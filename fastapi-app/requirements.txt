@@ -8,3 +8,5 @@ httpx2>=2.13.1            # FastAPI TestClient용 HTTP 클라이언트 (httpx는
 tzdata>=2025.2            # Asia/Seoul 시간대 데이터 (slim 이미지·Windows 에는 없을 수 있음)
 prometheus-fastapi-instrumentator>=8.1.0   # /metrics 엔드포인트 — Starlette 1.x 지원 버전 (7.x 이하는 설치 충돌)
 prometheus-client>=0.26.0
+psycopg[binary]>=3.3.9    # PostgreSQL 드라이버 (psycopg 3) — binary: libpq 가 함께 들어 있어 slim 이미지에 따로 설치할 것이 없다
+psycopg-pool>=3.3.3       # DB 연결 풀 — 요청마다 새로 접속하지 않고 연결을 돌려 쓴다

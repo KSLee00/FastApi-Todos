@@ -1,13 +1,29 @@
 import json
+import os
 import re
 import sqlite3
 import sys
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from time import perf_counter
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.conninfo import conninfo_to_dict
+
+# 단위 테스트는 실제 PostgreSQL 에서 돈다 — 테스트마다 모든 테이블을 비우므로 반드시 테스트 전용 DB 를 준다
+#   예) TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/todo_test pytest fastapi-app/tests
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
+if not TEST_DATABASE_URL:
+    pytest.exit("TEST_DATABASE_URL 이 없습니다 — 테스트용 PostgreSQL 주소를 주세요 "
+                "(예: postgresql://postgres:test@127.0.0.1:5432/todo_test)", returncode=4)
+if "test" not in conninfo_to_dict(TEST_DATABASE_URL).get("dbname", ""):
+    # 운영 DB 주소를 실수로 넣으면 실제 데이터가 지워진다 → DB 이름에 test 가 들어간 DB 에서만 돈다
+    pytest.exit("TEST_DATABASE_URL 의 DB 이름에 'test' 가 들어가야 합니다 (테스트가 테이블을 비운다)", returncode=4)
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL  # main 을 import 하기 전에 — 앱이 이 DB 로 접속한다
 
 # main.py 가 있는 fastapi-app 폴더를 import 경로에 추가 — 어느 폴더에서 pytest 를 실행해도 main 을 찾는다
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -31,11 +47,30 @@ class Clock:
         self.now += timedelta(days=days)
 
 
+def query(sql, params=()):
+    # 앱을 거치지 않고 DB 에 저장된 값을 직접 확인한다
+    with main.transaction() as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def empty_database():
+    # 모든 테이블을 비우고 id 번호도 1부터 다시 시작한다
+    with main.transaction() as conn:
+        conn.execute(f"TRUNCATE {', '.join(main.TABLES)} RESTART IDENTITY CASCADE")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def database_pool():
+    yield
+    main.close_pool()                            # 모든 테스트가 끝나면 DB 연결을 닫는다
+
+
 @pytest.fixture(autouse=True)
 def isolated_db(tmp_path, monkeypatch):
-    # 실제 DB 대신 테스트마다 새 임시 DB 사용 (본인 데이터 보호 + 테스트 간 격리)
+    # 테스트마다 빈 DB 에서 시작한다 (테스트 간 격리) — 예전 저장소(SQLite·JSON) 위치는 임시 폴더로
     # 테스트가 끝나면 tmp_path 와 monkeypatch 가 자동으로 원상 복구한다
-    monkeypatch.setattr(main, "DB_FILE", tmp_path / "todos.db")
+    empty_database()
+    monkeypatch.setattr(main, "SQLITE_FILE", tmp_path / "todos.db")
     monkeypatch.setattr(main, "LEGACY_FILES", [tmp_path / "todo.json"])
     monkeypatch.setattr(main, "SCRYPT_N", 2 ** 8)   # 비밀번호 해시를 가볍게 — 테스트 속도용 (운영은 2**15)
     monkeypatch.setattr(main, "LEGACY_OWNER", "")
@@ -144,7 +179,7 @@ def test_delete_todo_not_found():
 
 
 def test_version():
-    assert client.get("/version").json() == {"version": "8.0.0"}
+    assert client.get("/version").json() == {"version": "9.0.0"}
 
 
 # ---------- 진행도 · 하위 작업 (v4~) ----------
@@ -487,8 +522,7 @@ def test_signup_sets_safe_session_cookie():
 
 
 def test_password_is_hashed():
-    with closing(sqlite3.connect(main.DB_FILE)) as db:   # with 만으로는 연결이 닫히지 않는다
-        stored, = db.execute("SELECT password_hash FROM users WHERE username = 'tester'").fetchone()
+    stored = query("SELECT password_hash FROM users WHERE username = 'tester'")[0]["password_hash"]
     assert stored.startswith("scrypt$")
     assert TESTER["password"] not in stored
 
@@ -582,8 +616,8 @@ def test_delete_account_removes_only_own_data():
     assert bob.delete("/auth/me").status_code == 204
     assert bob.get("/todos").status_code == 401
     assert TestClient(app).post("/auth/login", json={"username": "bob", "password": "password123"}).status_code == 401
-    with closing(sqlite3.connect(main.DB_FILE)) as db:   # with 만으로는 연결이 닫히지 않는다
-        assert db.execute("SELECT COUNT(*) FROM completions WHERE user_id = 2").fetchone()[0] == 0
+    for table in ("todos", "completions", "sessions"):   # 외래 키(ON DELETE CASCADE)가 함께 지운다
+        assert query(f"SELECT COUNT(*) AS n FROM {table} WHERE user_id = 2")[0]["n"] == 0
     assert [t["title"] for t in client.get("/todos").json()] == ["tester 의 할 일"]
 
 
@@ -595,8 +629,7 @@ def test_legacy_data_not_claimed_without_owner():
     client.post("/auth/login", json=TESTER)
     new_user("first_after_upgrade")
     assert client.get("/todos").json() == []
-    with closing(sqlite3.connect(main.DB_FILE)) as db:   # with 만으로는 연결이 닫히지 않는다
-        assert db.execute("SELECT COUNT(*) FROM todos WHERE user_id IS NULL").fetchone()[0] == 1
+    assert query("SELECT COUNT(*) AS n FROM todos WHERE user_id IS NULL")[0]["n"] == 1
 
 
 def test_legacy_data_claimed_only_by_owner(monkeypatch):
@@ -609,26 +642,128 @@ def test_legacy_data_claimed_only_by_owner(monkeypatch):
     assert [t["title"] for t in owner.get("/todos").json()] == ["옛 할 일"]
 
 
-def test_upgrade_v5_database(tmp_path, monkeypatch, clock):
-    # v5 DB(user_id 열 없음)를 그대로 두고 v6 를 띄워도, 열을 추가하고 LEGACY_OWNER 가 데이터와 통계를 가져간다
-    v5_db = tmp_path / "v5.db"
-    with closing(sqlite3.connect(v5_db)) as db:
-        db.executescript("""
-            CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '', completed INTEGER NOT NULL DEFAULT 0, due_date TEXT,
-                progress INTEGER NOT NULL DEFAULT 0, subtasks TEXT NOT NULL DEFAULT '[]',
-                tags TEXT NOT NULL DEFAULT '[]', repeat TEXT NOT NULL DEFAULT 'none', completed_on TEXT);
-            CREATE TABLE completions (id INTEGER PRIMARY KEY AUTOINCREMENT, todo_id INTEGER NOT NULL,
-                title TEXT NOT NULL, completed_on TEXT NOT NULL);
-            INSERT INTO todos (id, title, completed, completed_on) VALUES (9, 'v5 할 일', 1, '2026-10-07');
-            INSERT INTO completions (todo_id, title, completed_on) VALUES (9, 'v5 할 일', '2026-10-07');
-        """)
-    monkeypatch.setattr(main, "DB_FILE", v5_db)
+# ---------- v8 SQLite → PostgreSQL 옮겨 담기 (v9~) ----------
+
+V5_SQLITE = """
+    CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '', completed INTEGER NOT NULL DEFAULT 0, due_date TEXT,
+        progress INTEGER NOT NULL DEFAULT 0, subtasks TEXT NOT NULL DEFAULT '[]',
+        tags TEXT NOT NULL DEFAULT '[]', repeat TEXT NOT NULL DEFAULT 'none', completed_on TEXT);
+    CREATE TABLE completions (id INTEGER PRIMARY KEY AUTOINCREMENT, todo_id INTEGER NOT NULL,
+        title TEXT NOT NULL, completed_on TEXT NOT NULL);
+"""
+# v8 의 SQLite 스키마 (v6 에서 user_id 열과 users · sessions, v8 에서 study_logs 가 생겼다)
+V8_SQLITE = V5_SQLITE + """
+    ALTER TABLE todos ADD COLUMN user_id INTEGER;
+    ALTER TABLE completions ADD COLUMN user_id INTEGER;
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT NOT NULL, failed_logins INTEGER NOT NULL DEFAULT 0, locked_until TEXT,
+        created_at TEXT NOT NULL);
+    CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at TEXT NOT NULL);
+    CREATE TABLE study_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+        todo_id INTEGER NOT NULL, title TEXT NOT NULL, mode TEXT NOT NULL, started_at TEXT NOT NULL,
+        planned_seconds INTEGER NOT NULL, ended_at TEXT);
+"""
+
+
+def write_sqlite(script, *rows):
+    # 테스트용 예전 SQLite 파일 — (SQL, 값) 묶음으로 행을 넣는다
+    with closing(sqlite3.connect(main.SQLITE_FILE)) as db:
+        db.executescript(script)
+        for sql, params in rows:
+            db.execute(sql, params)
+        db.commit()
+
+
+def write_v8_sqlite():
+    # 서버에 남아 있는 v8 DB 와 같은 모양: kslee(id 3)의 할 일·완료 기록·집중 기록·로그인 세션 + 주인 없는 v5 할 일
+    future = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+    write_sqlite(
+        V8_SQLITE,
+        ("INSERT INTO users (id, username, password_hash, created_at) VALUES (3, 'kslee', ?, ?)",
+         (main.hash_password("password123"), "2026-10-01T00:00:00+00:00")),
+        ("INSERT INTO sessions VALUES (?, 3, ?)", (main.token_hash("old-browser-token"), future)),
+        ("INSERT INTO sessions VALUES (?, 99, ?)", (main.token_hash("orphan"), future)),   # 지워진 계정의 찌꺼기
+        ("""INSERT INTO todos (id, user_id, title, completed, due_date, progress, subtasks, tags, repeat, completed_on)
+            VALUES (5, 3, '코딩테스트 LV2', 1, '2026-10-20', 100, ?, ?, 'weekly', '2026-10-07')""",
+         (json.dumps([{"title": "문제 1", "done": True}], ensure_ascii=False), json.dumps(["프로그래머스"], ensure_ascii=False))),
+        ("INSERT INTO todos (id, title) VALUES (9, 'v5 할 일')", ()),
+        ("INSERT INTO completions (user_id, todo_id, title, completed_on) VALUES (3, 5, '코딩테스트 LV2', '2026-10-07')", ()),
+        ("""INSERT INTO study_logs (user_id, todo_id, title, mode, started_at, planned_seconds, ended_at)
+            VALUES (3, 5, '코딩테스트 LV2', 'free', '2026-10-07T12:00:00+00:00', 14400, '2026-10-07T12:40:00+00:00')""", ()),
+    )
+
+
+def test_migrate_sqlite_v8_database(clock):     # 오늘 = 10/7 (완료한 주간 반복이 아직 초기화되지 않는 날)
+    write_v8_sqlite()
+    empty_database()                             # 새로 만든 PostgreSQL (아직 아무도 가입하지 않음)
+    assert main.migrate_sqlite() == 2
+
+    kslee = TestClient(app)
+    assert kslee.post("/auth/login", json={"username": "KSLEE", "password": "password123"}).json() == \
+        {"id": 3, "username": "kslee"}           # 비밀번호 해시를 그대로 옮겨서 같은 비밀번호로 로그인된다
+    todo, = kslee.get("/todos").json()
+    assert (todo["id"], todo["title"], todo["completed"], todo["due_date"], todo["repeat"]) == \
+        (5, "코딩테스트 LV2", True, "2026-10-20", "weekly")
+    assert todo["subtasks"] == [{"title": "문제 1", "done": True}]
+    assert todo["tags"] == ["프로그래머스"]
+    assert todo["study_seconds"] == 40 * 60      # 집중 기록도 옮겨졌다
+    assert kslee.get("/stats").json()["total"] == 1
+    # 브라우저에 남아 있던 로그인도 그대로 — 업그레이드했다고 다시 로그인할 필요가 없다
+    old_browser = TestClient(app, cookies={main.SESSION_COOKIE: "old-browser-token"})
+    assert old_browser.get("/auth/me").json()["username"] == "kslee"
+    # 새 번호는 옮겨 온 번호 다음부터 — 옛 id 와 겹치지 않는다
+    assert kslee.post("/todos", json={"title": "새 할 일"}).json()["id"] == 10
+    assert new_user("newbie").get("/auth/me").json()["id"] == 4
+    assert query("SELECT COUNT(*) AS n FROM todos WHERE user_id IS NULL")[0]["n"] == 1   # 주인 없는 v5 할 일
+    assert query("SELECT COUNT(*) AS n FROM sessions WHERE user_id = 99")[0]["n"] == 0   # 찌꺼기는 버린다
+    # 다시 옮기지 않도록 이름을 바꿔 둔다
+    assert not main.SQLITE_FILE.exists()
+    assert main.SQLITE_FILE.with_name("todos.db.migrated").exists()
+
+
+def test_migrate_sqlite_v5_database(monkeypatch, clock):
+    # v5 DB(user_id 열·users 표 없음)도 옮겨지고, LEGACY_OWNER 가 데이터와 통계를 가져간다
+    write_sqlite(
+        V5_SQLITE,
+        ("INSERT INTO todos (id, title, completed, completed_on) VALUES (9, 'v5 할 일', 1, '2026-10-07')", ()),
+        ("INSERT INTO completions (todo_id, title, completed_on) VALUES (9, 'v5 할 일', '2026-10-07')", ()),
+    )
+    empty_database()
+    assert main.migrate_sqlite() == 1
     monkeypatch.setattr(main, "LEGACY_OWNER", "owner")
     owner = new_user("owner")
-    todos = owner.get("/todos").json()
-    assert [(t["id"], t["title"]) for t in todos] == [(9, "v5 할 일")]
+    assert [(t["id"], t["title"]) for t in owner.get("/todos").json()] == [(9, "v5 할 일")]
     assert owner.get("/stats").json()["total"] == 1
+
+
+def test_migrate_sqlite_skipped_when_postgres_has_data():
+    write_v8_sqlite()                            # tester 가 이미 가입한 DB — 덮어쓰거나 섞지 않는다
+    assert main.migrate_sqlite() == 0
+    assert [r["username"] for r in query("SELECT username FROM users")] == ["tester"]
+    assert main.SQLITE_FILE.exists()
+
+
+def test_migrate_sqlite_without_file():
+    assert main.migrate_sqlite() == 0
+
+
+def test_migrate_sqlite_failure_copies_nothing():
+    # 중간에 실패하면 한 트랜잭션이라 하나도 옮기지 않는다 — 파일도 그대로 두어 고친 뒤 다시 옮길 수 있다
+    write_sqlite(V8_SQLITE, ("INSERT INTO todos (id, user_id, title, subtasks) VALUES (1, NULL, '깨진 행', 'not json')", ()))
+    empty_database()
+    with pytest.raises(json.JSONDecodeError):
+        main.migrate_sqlite()
+    assert query("SELECT COUNT(*) AS n FROM todos")[0]["n"] == 0
+    assert main.SQLITE_FILE.exists()
+
+
+def test_startup_migrates_sqlite():
+    write_v8_sqlite()
+    empty_database()
+    with TestClient(app) as started:             # with 로 열어야 서버 시작(lifespan)이 실행된다
+        assert started.post("/auth/login", json={"username": "kslee", "password": "password123"}).status_code == 200
+        assert [t["id"] for t in started.get("/todos").json()] == [5]
 
 
 def test_security_headers():
@@ -774,60 +909,127 @@ def test_calendar_lists_real_due_before_projection(clock):
     assert day_items(calendar(), "2026-10-20") == [("20일 마감", False), ("매일 반복", True)]
 
 
-# ---------- 동시 요청 · DB 잠금 (v7 부하 테스트에서 찾은 문제) ----------
+# ---------- 동시 요청 · 잠금 (v7 부하 테스트에서 찾은 문제 → v9 PostgreSQL) ----------
 
-def write_lock_is_free():
-    # 다른 연결에서 바로(timeout=0) 쓰기 잠금을 잡아 본다 — 잡히면 아무도 잠금을 쥐고 있지 않은 것
-    with closing(sqlite3.connect(main.DB_FILE, timeout=0, isolation_level=None)) as other:
-        try:
-            other.execute("BEGIN IMMEDIATE")
-            other.execute("ROLLBACK")
-            return True
-        except sqlite3.OperationalError:
-            return False
+def open_transactions():
+    # 이 DB 에서 트랜잭션을 연 채로 있는 다른 연결 수 (풀에서 쉬고 있는 연결은 세지 않는다)
+    with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as other:
+        return other.execute("""SELECT COUNT(*) FROM pg_stat_activity
+                                WHERE datname = current_database() AND pid <> pg_backend_pid()
+                                  AND xact_start IS NOT NULL""").fetchone()[0]
 
 
-def test_signup_hashes_password_outside_db_lock(monkeypatch):
+@contextmanager
+def lock_held_for_tester():
+    # 다른 요청이 tester 의 쓰기 잠금을 쥔 채 아직 끝나지 않은 상태를 만든다
+    with psycopg.connect(TEST_DATABASE_URL) as writer:
+        writer.execute("SELECT pg_advisory_xact_lock(%s, %s)", (main.USER_LOCK, TESTER_ID))
+        yield writer
+        writer.rollback()
+
+
+def test_signup_hashes_password_outside_transaction(monkeypatch):
     seen = []
     real = main.hash_password
 
     def spy(password):
-        seen.append(write_lock_is_free())
+        seen.append(open_transactions())
         return real(password)
 
     monkeypatch.setattr(main, "hash_password", spy)
     assert TestClient(app).post("/auth/signup", json={"username": "alice", "password": "password123"}).status_code == 201
-    assert seen == [True]                        # 해시를 계산하는 동안 다른 요청이 DB 에 쓸 수 있다
+    assert seen == [0]                           # 해시를 계산하는 동안 DB 연결·잠금을 쥐고 있지 않다
 
 
-def test_login_verifies_password_outside_db_lock(monkeypatch):
+def test_login_verifies_password_outside_transaction(monkeypatch):
     seen = []
     real = main.verify_password
 
     def spy(password, stored):
-        seen.append(write_lock_is_free())
+        seen.append(open_transactions())
         return real(password, stored)
 
     monkeypatch.setattr(main, "verify_password", spy)
     assert TestClient(app).post("/auth/login", json=TESTER).status_code == 200
-    assert seen == [True]
+    assert seen == [0]
 
 
 def test_reads_are_not_blocked_by_a_writer():
-    # 다른 요청이 쓰기 잠금을 쥐고 있어도, 로그인 확인·통계 조회는 기다리지 않고 바로 응답한다 (WAL)
-    with closing(sqlite3.connect(main.DB_FILE, isolation_level=None)) as writer:
-        writer.execute("BEGIN IMMEDIATE")
-        writer.execute("INSERT INTO completions (user_id, todo_id, title, completed_on) VALUES (1, 0, 'x', '2026-10-07')")
-        started = datetime.now()
+    # 다른 요청이 tester 의 쓰기 잠금을 쥐고 있어도, 로그인 확인·통계 조회는 기다리지 않고 바로 응답한다 (MVCC)
+    with lock_held_for_tester() as writer:
+        writer.execute("INSERT INTO completions (user_id, todo_id, title, completed_on) "
+                       "VALUES (%s, 0, 'x', '2026-10-07')", (TESTER_ID,))
+        started = perf_counter()
         assert client.get("/auth/me").status_code == 200
         assert client.get("/stats").json()["total"] == 0      # 아직 COMMIT 전이라 보이지 않는다
-        assert (datetime.now() - started).total_seconds() < 2  # 잠금을 기다렸다면 10초 뒤 실패했다
-        writer.execute("ROLLBACK")
+        assert perf_counter() - started < 2                  # 잠금을 기다렸다면 여기까지 오지 못한다
 
 
-def test_database_uses_wal_mode():
-    with closing(sqlite3.connect(main.DB_FILE)) as db:
-        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+def test_other_users_do_not_wait_for_a_users_lock():
+    # SQLite 는 DB 전체를 잠가 모든 사용자가 기다렸다 — 이제는 같은 사용자의 쓰기끼리만 기다린다
+    bob = new_user("bob")
+    with lock_held_for_tester():
+        started = perf_counter()
+        assert bob.post("/todos", json={"title": "bob 의 할 일"}).status_code == 201
+        assert perf_counter() - started < 2
+
+
+def test_same_user_writes_are_serialized(clock):
+    # 같은 할 일을 여러 탭에서 동시에 완료해도 완료 기록은 하나 — 잠금이 없으면 모두 '미완료'를 읽고 각자 기록한다
+    todo = create()
+    token = client.cookies.get(main.SESSION_COOKIE)
+
+    def complete(_):
+        tab = TestClient(app, cookies={main.SESSION_COOKIE: token})
+        return tab.put(f"/todos/{todo['id']}", json={**todo, "completed": True}).status_code
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(complete, range(8))) == [200] * 8
+    assert stats()["total"] == 1
+
+
+def test_concurrent_signup_with_same_username():
+    # 같은 아이디(대소문자만 다름)로 동시에 가입하면 한 명만 성공하고 나머지는 409 — 500 이 나면 안 된다
+    def signup(i):
+        name = "racer" if i % 2 else "RACER"
+        return TestClient(app).post("/auth/signup", json={"username": name, "password": "password123"}).status_code
+
+    with ThreadPoolExecutor(6) as pool:
+        assert sorted(pool.map(signup, range(6))) == [201] + [409] * 5
+
+
+# ---------- PostgreSQL 스키마 (v9~) ----------
+
+def test_schema_uses_real_column_types():
+    # SQLite 처럼 글자로 저장하지 않고 DB 가 형식을 검사한다
+    rows = query("""SELECT table_name, column_name, data_type FROM information_schema.columns
+                    WHERE table_schema = current_schema()""")
+    types = {(r["table_name"], r["column_name"]): r["data_type"] for r in rows}
+    assert types[("todos", "completed")] == "boolean"
+    assert types[("todos", "due_date")] == "date"
+    assert types[("todos", "subtasks")] == "jsonb"
+    assert types[("todos", "tags")] == "jsonb"
+    assert types[("study_logs", "started_at")] == "timestamp with time zone"
+    assert types[("users", "locked_until")] == "timestamp with time zone"
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE todos SET progress = 101",           # 진행도는 0~100
+    "UPDATE todos SET repeat = 'monthly'",       # 반복은 none · daily · weekly
+    "UPDATE todos SET user_id = 999",            # 없는 사용자의 할 일
+])
+def test_database_rejects_invalid_rows(sql):
+    # API 를 거치지 않고 DB 에 직접 써도 잘못된 값은 DB 가 막는다 (CHECK · 외래 키)
+    create()
+    with pytest.raises(psycopg.IntegrityError):
+        query(sql + " RETURNING id")
+
+
+def test_schema_setup_is_idempotent():
+    # 앱이 여러 번(여러 개) 떠도 테이블을 다시 만들거나 데이터를 지우지 않는다
+    create(title="남아 있어야 하는 할 일")
+    main.close_pool()
+    assert [t.title for t in load_todos()] == ["남아 있어야 하는 할 일"]
 
 
 # ---------- 집중 타이머 (v8~) ----------
@@ -931,7 +1133,8 @@ def test_timer_splits_across_midnight(focus):
     assert days["2026-10-07"] == 30 * 60
     assert days["2026-10-08"] == 30 * 60
     calendar_days = {d["date"]: d["study_seconds"] for d in client.get("/calendar").json()["days"]}
-    assert calendar_days["2026-10-07"] == 30 * 60 and calendar_days["2026-10-08"] == 30 * 60
+    assert calendar_days["2026-10-07"] == 30 * 60
+    assert calendar_days["2026-10-08"] == 30 * 60
 
 
 @pytest.mark.parametrize("mode", ["", "sprint"])
@@ -978,8 +1181,15 @@ def test_delete_account_removes_study_logs(focus):
     bob.post(f"/todos/{todo['id']}/timer", json={"mode": "free"})
     focus.advance(minutes=5)
     assert bob.delete("/auth/me").status_code == 204
-    with closing(sqlite3.connect(main.DB_FILE)) as db:
-        assert db.execute("SELECT COUNT(*) FROM study_logs WHERE user_id = 2").fetchone()[0] == 0
+    assert query("SELECT COUNT(*) AS n FROM study_logs WHERE user_id = 2")[0]["n"] == 0
+
+
+def test_database_allows_one_running_timer_per_user(focus):
+    # 실행 중인 타이머는 사용자마다 하나 — 코드를 거치지 않고 직접 넣어도 DB(부분 유니크 인덱스)가 거부한다
+    start(create(), "free")
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        query("""INSERT INTO study_logs (user_id, todo_id, title, mode, started_at, planned_seconds)
+                 VALUES (%s, 1, 'x', 'free', now(), 60) RETURNING id""", (TESTER_ID,))
 
 
 # ---------- 액세스 로그 (Loki · #9) ----------

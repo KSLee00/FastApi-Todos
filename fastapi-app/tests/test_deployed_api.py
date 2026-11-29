@@ -1,10 +1,10 @@
 # 배포된 서버에 실제 HTTP 요청을 보내 API를 확인하는 통합 테스트
-# 실행: BASE_URL=http://[서버 IP]:[port num] EXPECTED_VERSION=8.0.0 pytest fastapi-app/tests/test_deployed_api.py
+# 실행: BASE_URL=http://[서버 IP]:[port num] EXPECTED_VERSION=9.0.0 pytest fastapi-app/tests/test_deployed_api.py
 # BASE_URL 이 없으면 이 파일은 통째로 건너뛴다 → pytest fastapi-app/tests 는 단위 테스트만 실행된다
 # v6 부터는 일회용 계정(it_xxxx)으로 가입해서 테스트하고, 끝나면 계정을 삭제한다 → 실제 사용자 데이터는 건드리지 않는다
 # (선택) INTEGRATION_USER / INTEGRATION_PASSWORD: 재배포 후 데이터 유지 검사에 쓸 고정 계정 — 없으면 그 검사만 건너뛴다
 #
-# v1 ~ v8 가 동시에 떠 있어도 이 파일 하나로 모두 검사한다.
+# v1 ~ v9 가 동시에 떠 있어도 이 파일 하나로 모두 검사한다.
 # 먼저 서버 버전을 알아낸 뒤, 그 버전에 없는 기능의 테스트는 skip 한다.
 #   v1: CRUD                     v2: + /version, 설명 500자 제한
 #   v3: + 마감일(due_date)        v4: + 진행도, 하위 작업, 동시 요청 잠금
@@ -12,6 +12,7 @@
 #   v6: + 회원가입·로그인(사용자별 데이터), 보안 헤더, API 문서 비공개, /metrics
 #   v7: + 캘린더 보기(/calendar)
 #   v8: + 집중 타이머(/todos/{id}/timer, /timer/stop)
+#   v9: + PostgreSQL 저장소 (동시 가입·동시 완료에도 기록이 겹치지 않는다)
 import os
 import secrets
 import time
@@ -471,7 +472,8 @@ def test_focus_timer_round_trip(client, todo):
         response = client.post(f"/todos/{todo['id']}/timer", json={"mode": "free"})
         assert response.status_code == 201
         timer = client.get("/timer").json()
-        assert timer["running"] is True and timer["todo_id"] == todo["id"]
+        assert timer["running"] is True
+        assert timer["todo_id"] == todo["id"]
         time.sleep(1.2)
         recorded = client.post("/timer/stop").json()["recorded_seconds"]
         assert recorded >= 1
@@ -486,3 +488,37 @@ def test_timer_requires_login():
     with httpx2.Client(base_url=BASE_URL, timeout=5) as anonymous:
         assert anonymous.get("/timer").status_code == 401
         assert anonymous.post("/timer/stop").status_code == 401
+
+
+# ---------- v9 부터 ----------
+
+@since("9.0.0")
+def test_concurrent_signup_with_same_username():
+    # 같은 아이디로 동시에 가입하면 한 명만 성공 (PostgreSQL 유니크 인덱스) — 500 이 나면 안 된다
+    credentials = {"username": f"it_{uuid.uuid4().hex[:10]}", "password": secrets.token_urlsafe(16)}
+
+    def signup(_):
+        with httpx2.Client(base_url=BASE_URL, timeout=10) as http:
+            return http.post("/auth/signup", json=credentials).status_code
+
+    try:
+        with ThreadPoolExecutor(5) as pool:
+            assert sorted(pool.map(signup, range(5))) == [201] + [409] * 4
+    finally:
+        with httpx2.Client(base_url=BASE_URL, timeout=5) as http:
+            if http.post("/auth/login", json=credentials).status_code == 200:
+                http.delete("/auth/me")
+
+
+@since("9.0.0")
+def test_concurrent_completion_counts_once(client, todo):
+    # 같은 할 일을 동시에 완료해도 완료 기록은 하나 (사용자별 잠금)
+    before = client.get("/stats").json()["total"]
+    done = {"title": todo["title"], "completed": True}
+    try:
+        with ThreadPoolExecutor(5) as pool:
+            codes = list(pool.map(lambda _: client.put(f"/todos/{todo['id']}", json=done).status_code, range(5)))
+        assert codes == [200] * 5
+        assert client.get("/stats").json()["total"] == before + 1
+    finally:
+        client.put(f"/todos/{todo['id']}", json={**done, "completed": False})
