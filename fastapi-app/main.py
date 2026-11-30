@@ -309,6 +309,21 @@ def close_pool() -> None:
         pool.close()
 
 
+_forked_pools: list[ConnectionPool] = []         # 복제된 프로세스가 물려받은 풀 — 닫지도 버리지도 않고 묻어 둔다
+
+
+def forget_pool_after_fork() -> None:
+    # 프로세스를 복제(fork)하면 부모의 DB 연결(소켓)까지 복제된다 — 둘이 같은 연결로 말하면 응답이 뒤섞인다.
+    # 복제된 쪽은 부모의 풀을 쓰지 않고 처음 쓸 때 새로 연다. 닫으면(또는 정리되면) 부모의 연결까지 끊기므로
+    # 참조를 남겨 둔다. (뮤테이션 테스트 도구 mutmut 이 뮤턴트마다 fork 해서 테스트를 돌린다)
+    if "main" in _pool:
+        _forked_pools.append(_pool.pop("main"))
+
+
+if hasattr(os, "register_at_fork"):              # Windows 에는 fork 가 없다
+    os.register_at_fork(after_in_child=forget_pool_after_fork)
+
+
 @contextmanager
 def transaction(lock_user: int | None = None) -> Iterator[psycopg.Connection]:
     # 블록이 정상으로 끝나면 COMMIT, 예외(404 등)가 나면 하던 변경을 모두 ROLLBACK — 연결은 풀로 돌아간다
@@ -367,13 +382,10 @@ def fetch(conn: psycopg.Connection, todo_id: int, user_id: int) -> TodoItem:
     return from_row(row)
 
 
-def load_todos(user_id: int | None = None) -> list[TodoItem]:
+def load_todos() -> list[TodoItem]:
+    # 모든 사람의 할 일 — 테스트에서 DB 에 저장된 값을 확인할 때 쓴다
     with transaction() as conn:
-        if user_id is None:
-            rows = conn.execute("SELECT * FROM todos ORDER BY id")
-        else:
-            rows = conn.execute("SELECT * FROM todos WHERE user_id = %s ORDER BY id", (user_id,))
-        return [from_row(r) for r in rows]
+        return [from_row(r) for r in conn.execute("SELECT * FROM todos ORDER BY id")]
 
 
 def save_todos(todos: list[TodoItem], user_id: int | None = None) -> None:
@@ -436,7 +448,8 @@ def parse_day(value: str | None) -> date | None:
     return date.fromisoformat(value) if value else None
 
 
-def copy_sqlite(conn: psycopg.Connection, data: dict[str, list[Row]]) -> None:
+def copy_sqlite(conn: psycopg.Connection, data: dict[str, list[Row]]) -> dict[str, int]:
+    # 옮긴 행 수를 테이블별로 돌려준다
     users = {u["id"] for u in data["users"]}
 
     def owned(row: Row, nullable: bool) -> bool:
@@ -444,29 +457,37 @@ def copy_sqlite(conn: psycopg.Connection, data: dict[str, list[Row]]) -> None:
         owner = row.get("user_id")
         return owner in users or (nullable and owner is None)
 
-    for u in data["users"]:
+    rows = {
+        "users": data["users"],
+        "sessions": [r for r in data["sessions"] if owned(r, False)],   # 세션도 옮겨서 로그인이 풀리지 않게
+        "todos": [r for r in data["todos"] if owned(r, True)],          # NULL = v5 까지의 주인 없는 할 일
+        "completions": [r for r in data["completions"] if owned(r, True)],
+        "study_logs": [r for r in data["study_logs"] if owned(r, False)],
+    }
+    for u in rows["users"]:
         conn.execute("""INSERT INTO users (id, username, password_hash, failed_logins, locked_until, created_at)
                         VALUES (%s, %s, %s, %s, %s, %s)""",
                      (u["id"], u["username"], u["password_hash"], u["failed_logins"],
                       parse_time(u["locked_until"]), parse_time(u["created_at"])))
-    for s in filter(lambda r: owned(r, False), data["sessions"]):   # 세션도 옮겨서 로그인이 풀리지 않게
+    for s in rows["sessions"]:
         conn.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (%s, %s, %s)",
                      (s["token_hash"], s["user_id"], parse_time(s["expires_at"])))
-    for t in filter(lambda r: owned(r, True), data["todos"]):
+    for t in rows["todos"]:
         fields = {k: v for k, v in t.items() if k != "user_id"}
         todo = TodoItem(**{**fields, "completed": bool(t["completed"]),
                            "subtasks": json.loads(t["subtasks"]), "tags": json.loads(t["tags"])})
         insert(conn, todo, t.get("user_id"), keep_id=True)
-    for c in filter(lambda r: owned(r, True), data["completions"]):
+    for c in rows["completions"]:
         conn.execute("INSERT INTO completions (user_id, todo_id, title, completed_on) VALUES (%s, %s, %s, %s)",
                      (c.get("user_id"), c["todo_id"], c["title"], parse_day(c["completed_on"])))
-    for s in filter(lambda r: owned(r, False), data["study_logs"]):
+    for s in rows["study_logs"]:
         conn.execute("""INSERT INTO study_logs (user_id, todo_id, title, mode, started_at, planned_seconds, ended_at)
                         VALUES (%s, %s, %s, %s, %s, %s, %s)""",
                      (s["user_id"], s["todo_id"], s["title"], s["mode"], parse_time(s["started_at"]),
                       s["planned_seconds"], parse_time(s["ended_at"])))
     for table in ("users", "todos"):             # 원래 id 를 그대로 옮긴 테이블
         sync_ids(conn, table)
+    return {table: len(r) for table, r in rows.items()}
 
 
 def migrate_sqlite() -> int:
@@ -478,12 +499,11 @@ def migrate_sqlite() -> int:
         lock_setup(conn)
         if database_in_use(conn):                # 이미 옮겼거나 새로 쓰기 시작한 DB 는 건드리지 않는다
             return 0
-        data = read_sqlite(SQLITE_FILE)
-        copy_sqlite(conn, data)
+        copied = copy_sqlite(conn, read_sqlite(SQLITE_FILE))
     rename_migrated(SQLITE_FILE)
     log.info("SQLite → PostgreSQL: 사용자 %d명, 할 일 %d개, 완료 기록 %d개, 집중 기록 %d개를 옮겼습니다.",
-             len(data["users"]), len(data["todos"]), len(data["completions"]), len(data["study_logs"]))
-    return len(data["todos"])
+             copied["users"], copied["todos"], copied["completions"], copied["study_logs"])
+    return copied["todos"]
 
 
 # ---------- 계정 · 로그인 ----------
@@ -742,8 +762,10 @@ async def lifespan(_: FastAPI):
     # 서버가 뜰 때 한 번 — 옮길 것이 없으면 아무 일도 안 한다 (SQLite 가 먼저, 그다음 아주 옛날 JSON)
     migrate_sqlite()
     migrate_legacy_json()
-    yield
-    close_pool()                                 # 서버가 꺼질 때 DB 연결을 정리한다
+    try:
+        yield
+    finally:
+        close_pool()                             # 서버가 꺼질 때(오류로 멈춰도) DB 연결을 정리한다
 
 
 app = FastAPI(

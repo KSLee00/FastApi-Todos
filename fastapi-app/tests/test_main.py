@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -23,6 +24,10 @@ if not TEST_DATABASE_URL:
 if "test" not in conninfo_to_dict(TEST_DATABASE_URL).get("dbname", ""):
     # 운영 DB 주소를 실수로 넣으면 실제 데이터가 지워진다 → DB 이름에 test 가 들어간 DB 에서만 돈다
     pytest.exit("TEST_DATABASE_URL 의 DB 이름에 'test' 가 들어가야 합니다 (테스트가 테이블을 비운다)", returncode=4)
+try:                                             # 접속이 안 되면 테스트마다 기다리지 말고 바로 알려 준다
+    psycopg.connect(TEST_DATABASE_URL, connect_timeout=5).close()
+except psycopg.OperationalError as error:
+    pytest.exit(f"테스트용 PostgreSQL 에 접속할 수 없습니다 (DB 가 떠 있는지, 주소·DB 이름 확인): {error}", returncode=4)
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL  # main 을 import 하기 전에 — 앱이 이 DB 로 접속한다
 
 # main.py 가 있는 fastapi-app 폴더를 import 경로에 추가 — 어느 폴더에서 pytest 를 실행해도 main 을 찾는다
@@ -163,6 +168,7 @@ def test_update_todo_not_found():
     updated_todo = {"title": "Updated", "description": "Updated description", "completed": True}
     response = client.put("/todos/1", json=updated_todo)
     assert response.status_code == 404
+    assert response.json()["detail"] == "To-Do item not found"   # 화면이 이 문구로 안내한다
 
 
 def test_delete_todo():
@@ -380,8 +386,18 @@ def test_weekly_repeat_resets_next_week(clock):
     clock.advance(4)                                                # 같은 주 일요일
     assert client.get("/todos").json()[0]["completed"] is True
     clock.advance(1)                                                # 다음 주 월요일
-    assert client.get("/todos").json()[0]["completed"] is False
+    again = client.get("/todos").json()[0]
+    assert again["completed"] is False
+    assert again["progress"] == 0                                   # 하위 작업이 없어도 진행도 100% → 0%
     assert todo["repeat"] == "weekly"
+
+
+def test_daily_repeat_moves_past_due_date(clock):
+    # 4일 전 마감인 매일 반복을 완료하면, 다음 날에는 마감일이 그날(오늘)로 따라온다
+    # (5일 차이 — 이틀 간격으로 밀면 하루 넘어가서 틀린 계산이 드러난다)
+    update(create(repeat="daily", due_date=(TODAY - timedelta(days=4)).isoformat()), completed=True)
+    clock.advance(1)
+    assert client.get("/todos").json()[0]["due_date"] == clock.now.isoformat()
 
 
 def test_repeat_moves_past_due_date(clock):
@@ -396,6 +412,21 @@ def test_non_repeating_todo_stays_completed(clock):
     update(create(), completed=True)
     clock.advance(3)
     assert client.get("/todos").json()[0]["completed"] is True
+
+
+@pytest.mark.parametrize("completed, completed_on, repeat, expected", [
+    # 뮤테이션 테스트에서 찾은 구멍: API 는 '완료 + 반복' 할 일만 이 함수에 넘겨서 아래 경우를 한 번도 검사하지 않았다
+    (False, TODAY - timedelta(days=1), "daily", False),   # 완료하지 않은 일은 되돌릴 것이 없다
+    (True, None, "daily", False),                         # 완료한 날을 모르면 되돌리지 않는다
+    (True, TODAY - timedelta(days=30), "none", False),    # 반복하지 않는 일은 아무리 지나도 그대로
+    (True, TODAY, "daily", False),                        # 오늘 완료한 매일 반복 → 아직
+    (True, TODAY - timedelta(days=1), "daily", True),     # 어제 완료한 매일 반복 → 다시 미완료로
+    (True, TODAY - timedelta(days=2), "weekly", False),   # 같은 주(월요일 시작)
+    (True, TODAY - timedelta(days=3), "weekly", True),    # 지난주 일요일
+])
+def test_period_passed(completed, completed_on, repeat, expected):
+    todo = TodoItem(id=1, title="반복", completed=completed, completed_on=completed_on, repeat=repeat)
+    assert main.period_passed(todo, TODAY) is expected
 
 
 def test_client_cannot_set_completed_on(clock):
@@ -440,8 +471,9 @@ def test_uncheck_removes_completion(clock):
 
 def test_editing_completed_todo_does_not_double_count(clock):
     todo = update(create(), completed=True)
-    update(todo, description="메모 추가")        # 완료 상태에서 내용만 고쳐도 다시 세지 않는다
+    edited = update(todo, description="메모 추가")   # 완료 상태에서 내용만 고쳐도 다시 세지 않는다
     assert stats()["total"] == 1
+    assert edited["completed_on"] == TODAY.isoformat()   # 완료한 날도 그대로 (지워지면 반복 초기화가 안 된다)
 
 
 def test_delete_keeps_history(clock):
@@ -504,6 +536,7 @@ def test_requires_login(method, url):
     anonymous = TestClient(app)
     response = getattr(anonymous, method)(url, **({"json": {"title": "x"}} if method in ("post", "put") else {}))
     assert response.status_code == 401
+    assert response.json()["detail"] == "로그인이 필요합니다."   # 화면이 이 응답을 보고 로그인 창을 띄운다
 
 
 def test_public_pages_without_login():
@@ -519,6 +552,9 @@ def test_signup_sets_safe_session_cookie():
     cookie = response.headers["set-cookie"].lower()
     assert "httponly" in cookie                                 # 스크립트가 읽지 못한다
     assert "samesite=strict" in cookie                          # 다른 사이트 요청에 붙지 않는다
+    assert "max-age=604800" in cookie                           # 7일 뒤 만료 (서버 세션과 같은 기간)
+    assert "path=/" in cookie                                   # 모든 주소에서 로그인이 유지된다
+    assert len(response.cookies.get(main.SESSION_COOKIE)) >= 43   # 추측할 수 없는 길이의 토큰 (32바이트)
 
 
 def test_password_is_hashed():
@@ -595,7 +631,9 @@ def test_session_expires(utc):
 
 def test_forged_cookie_rejected():
     forged = TestClient(app, cookies={main.SESSION_COOKIE: "made-up-token"})
-    assert forged.get("/todos").status_code == 401
+    response = forged.get("/todos")
+    assert response.status_code == 401
+    assert response.json()["detail"] == "로그인이 필요합니다."
 
 
 def test_users_cannot_touch_each_others_todos():
@@ -680,8 +718,8 @@ def write_v8_sqlite():
     future = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
     write_sqlite(
         V8_SQLITE,
-        ("INSERT INTO users (id, username, password_hash, created_at) VALUES (3, 'kslee', ?, ?)",
-         (main.hash_password("password123"), "2026-10-01T00:00:00+00:00")),
+        ("INSERT INTO users (id, username, password_hash, locked_until, created_at) VALUES (3, 'kslee', ?, ?, ?)",
+         (main.hash_password("password123"), "2026-10-01T00:05:00+00:00", "2026-10-01T00:00:00+00:00")),
         ("INSERT INTO sessions VALUES (?, 3, ?)", (main.token_hash("old-browser-token"), future)),
         ("INSERT INTO sessions VALUES (?, 99, ?)", (main.token_hash("orphan"), future)),   # 지워진 계정의 찌꺼기
         ("""INSERT INTO todos (id, user_id, title, completed, due_date, progress, subtasks, tags, repeat, completed_on)
@@ -691,13 +729,25 @@ def write_v8_sqlite():
         ("INSERT INTO completions (user_id, todo_id, title, completed_on) VALUES (3, 5, '코딩테스트 LV2', '2026-10-07')", ()),
         ("""INSERT INTO study_logs (user_id, todo_id, title, mode, started_at, planned_seconds, ended_at)
             VALUES (3, 5, '코딩테스트 LV2', 'free', '2026-10-07T12:00:00+00:00', 14400, '2026-10-07T12:40:00+00:00')""", ()),
+        # 지워진 계정(99)의 찌꺼기 — 외래 키에 걸리므로 옮기지 않아야 한다
+        ("INSERT INTO todos (id, user_id, title) VALUES (11, 99, '찌꺼기')", ()),
+        ("INSERT INTO completions (user_id, todo_id, title, completed_on) VALUES (99, 11, '찌꺼기', '2026-10-07')", ()),
+        ("""INSERT INTO study_logs (user_id, todo_id, title, mode, started_at, planned_seconds, ended_at)
+            VALUES (99, 11, '찌꺼기', 'free', '2026-10-07T12:00:00+00:00', 60, '2026-10-07T12:01:00+00:00')""", ()),
     )
 
 
-def test_migrate_sqlite_v8_database(clock):     # 오늘 = 10/7 (완료한 주간 반복이 아직 초기화되지 않는 날)
+def test_migrate_sqlite_v8_database(clock, caplog):   # 오늘 = 10/7 (완료한 주간 반복이 아직 초기화되지 않는 날)
     write_v8_sqlite()
     empty_database()                             # 새로 만든 PostgreSQL (아직 아무도 가입하지 않음)
-    assert main.migrate_sqlite() == 2
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    assert main.migrate_sqlite() == 2            # kslee 의 할 일 + 주인 없는 v5 할 일 (찌꺼기는 빼고)
+    # 서버 로그에 실제로 옮긴 개수를 남긴다 (배포할 때 docker compose logs 로 확인)
+    assert "사용자 1명, 할 일 2개, 완료 기록 1개, 집중 기록 1개를 옮겼습니다" in caplog.text
+    assert query("SELECT locked_until FROM users")[0]["locked_until"] == \
+        datetime(2026, 10, 1, 0, 5, tzinfo=timezone.utc)   # 로그인 잠금 시각도 시각 자료형으로
+    for table in ("todos", "completions", "study_logs"):
+        assert query(f"SELECT COUNT(*) AS n FROM {table} WHERE user_id = 99")[0]["n"] == 0
 
     kslee = TestClient(app)
     assert kslee.post("/auth/login", json={"username": "KSLEE", "password": "password123"}).json() == \
@@ -909,6 +959,44 @@ def test_calendar_lists_real_due_before_projection(clock):
     assert day_items(calendar(), "2026-10-20") == [("20일 마감", False), ("매일 반복", True)]
 
 
+def shown(due, repeat, start="2026-10-01", end="2026-10-31"):
+    # 달력 계산 함수만 직접 불러서 (날짜, 미리 보기) 목록을 본다 — 화면은 그 달 밖 날짜를 버리므로 API 로는 안 보이는 실수까지 잡는다
+    todo = TodoItem(id=1, title="x", due_date=due, repeat=repeat)
+    return [(d.isoformat(), p) for d, p in main.occurrences(todo, date.fromisoformat(start), date.fromisoformat(end), TODAY)]
+
+
+@pytest.mark.parametrize("due, expected", [
+    ("2026-10-01", [("2026-10-01", False)]),     # 달의 첫날 (경계)
+    ("2026-10-31", [("2026-10-31", False)]),     # 달의 마지막 날 (경계)
+    ("2026-09-30", []),                          # 하루 전 달
+    ("2026-11-01", []),                          # 하루 뒤 달
+])
+def test_occurrences_month_edges(due, expected):
+    assert shown(due, "none") == expected
+
+
+def test_occurrences_weekly_due_on_first_day():
+    assert shown("2026-10-01", "weekly") == [("2026-10-01", False), ("2026-10-08", True), ("2026-10-15", True),
+                                             ("2026-10-22", True), ("2026-10-29", True)]
+
+
+def test_occurrences_weekly_due_on_last_day():
+    # 마지막 날 마감인 매주 반복: 실제 마감일은 보이고, 다음 주기(11/7)는 이 달 밖이라 없다
+    assert shown("2026-10-31", "weekly") == [("2026-10-31", False)]
+
+
+def test_occurrences_weekly_due_before_month():
+    # 지난달 마감인 매주 반복: 실제 마감일은 이 달에 없고, 미리 보기만 오늘(10/7)부터 같은 요일로
+    assert shown("2026-09-30", "weekly") == [("2026-10-07", True), ("2026-10-14", True), ("2026-10-21", True),
+                                             ("2026-10-28", True)]
+
+
+def test_occurrences_future_month_starts_inside_month():
+    # 다음 달을 볼 때 미리 보기는 그 달 1일 이후부터 (달 밖의 날짜를 만들지 않는다)
+    assert shown("2026-10-07", "weekly", "2026-11-01", "2026-11-30") == [
+        ("2026-11-04", True), ("2026-11-11", True), ("2026-11-18", True), ("2026-11-25", True)]
+
+
 # ---------- 동시 요청 · 잠금 (v7 부하 테스트에서 찾은 문제 → v9 PostgreSQL) ----------
 
 def open_transactions():
@@ -1025,6 +1113,19 @@ def test_database_rejects_invalid_rows(sql):
         query(sql + " RETURNING id")
 
 
+def test_forked_process_opens_its_own_pool():
+    # fork 된 프로세스(뮤테이션 테스트의 뮤턴트 실행 등)는 부모의 DB 연결을 같이 쓰지 않고 새로 연다
+    parent = main.get_pool()
+    main.forget_pool_after_fork()                # fork 직후 복제된 프로세스에서 불리는 함수
+    try:
+        assert main.get_pool() is not parent
+        assert not parent.closed                 # 부모의 연결은 닫지 않는다 (닫으면 부모 쪽도 끊긴다)
+        assert [t.title for t in load_todos()] == []
+    finally:
+        main._forked_pools.remove(parent)
+        parent.close()
+
+
 def test_schema_setup_is_idempotent():
     # 앱이 여러 번(여러 개) 떠도 테이블을 다시 만들거나 데이터를 지우지 않는다
     create(title="남아 있어야 하는 할 일")
@@ -1071,8 +1172,17 @@ def test_timer_start_defaults_to_pomodoro(focus):
     assert timer["running"] is True
     assert (timer["todo_id"], timer["title"], timer["mode"]) == (todo["id"], "코딩테스트 LV2", "pomodoro")
     assert timer["planned_seconds"] == 25 * 60
+    assert datetime.fromisoformat(timer["started_at"]) == focus.now   # 화면이 이 시각으로 남은 시간을 그린다
     focus.advance(minutes=10)
     assert client.get("/timer").json()["elapsed_seconds"] == 600   # 새로고침해도 서버가 이어서 센다
+    assert client.get("/todos").json()[0]["study_seconds"] == 600  # 멈추기 전에도 할 일에 지금까지 시간이 보인다
+
+
+def test_pomodoro_ends_exactly_at_25_minutes(focus):
+    start(create(), "pomodoro")
+    focus.advance(minutes=25)                    # 딱 25분이 되는 순간 끝난다 (경계)
+    assert client.get("/timer").json()["running"] is False
+    assert client.get("/stats").json()["study_today_seconds"] == 25 * 60
 
 
 def test_stop_records_time(focus):
